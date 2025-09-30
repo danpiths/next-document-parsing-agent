@@ -5,6 +5,7 @@ import { lookup } from "mime-types";
 import OpenAI from "openai";
 import { internalAction } from "./_generated/server";
 import { RETRY_CONFIGS, withRetry } from "./utils/retry";
+import { internal } from "./_generated/api";
 
 interface ProcessedDocument {
   extractedText: string;
@@ -42,7 +43,9 @@ export const processDocumentContent = internalAction({
       }
 
       const fileData = await response.arrayBuffer();
-      const format = args.documentFormat.toLowerCase();
+      
+      // Convert MIME type to file extension if needed
+      const format = normalizeFileFormat(args.documentFormat, args.fileName);
 
       // Validate LlamaParse support
       if (!isLlamaParseSupported(format)) {
@@ -82,6 +85,51 @@ const supportedLlamaParseFormats = [
   "bmp",
   "heic",
 ];
+
+// MIME type to file extension mapping
+const mimeTypeToExtension: Record<string, string> = {
+  "application/pdf": "pdf",
+  "application/msword": "doc",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+  "application/vnd.ms-excel": "xls",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+  "text/plain": "txt",
+  "image/jpeg": "jpg",
+  "image/jpg": "jpg",
+  "image/png": "png",
+  "image/gif": "gif",
+  "image/tiff": "tiff",
+  "image/bmp": "bmp",
+  "image/heic": "heic",
+};
+
+/**
+ * Normalize file format from MIME type or file extension
+ */
+function normalizeFileFormat(documentFormat: string, fileName: string): string {
+  // If it's a MIME type, convert to extension
+  if (documentFormat.includes("/")) {
+    const extension = mimeTypeToExtension[documentFormat.toLowerCase()];
+    if (extension) {
+      return extension;
+    }
+  }
+  
+  // If it's already an extension, use it
+  if (!documentFormat.includes("/")) {
+    return documentFormat.toLowerCase();
+  }
+  
+  // Fallback: extract extension from filename
+  const fileExtension = fileName.split('.').pop()?.toLowerCase();
+  if (fileExtension) {
+    return fileExtension;
+  }
+  
+  // Last resort: return the original format
+  return documentFormat.toLowerCase();
+}
+
 /**
  * Check if file format is supported by LlamaParse
  */

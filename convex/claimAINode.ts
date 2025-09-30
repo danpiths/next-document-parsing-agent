@@ -1437,6 +1437,80 @@ export const generateFinalDecision = internalAction({
   },
 });
 
+// Minimal, no-tracing specialized chunk retrieval that consolidates chunks by document
+export const getSpecializedChunksRaw = action({
+  args: {
+    query: v.string(),
+    userId: v.id("users"),
+    claimId: v.id("claims"),
+  },
+  handler: async (ctx, args) => {
+    // Get both policy and claim-specific chunks
+    const results = await Promise.all([
+      ctx.runAction(api.documents.searchDocumentChunks, {
+        query: args.query,
+        userId: args.userId,
+        limit: 8,
+      }) as Promise<ChunkSearchResult[]>,
+      ctx.runAction(api.documents.searchDocumentChunks, {
+        query: args.query,
+        claimId: args.claimId,
+        userId: args.userId,
+        limit: 15,
+      }) as Promise<ChunkSearchResult[]>,
+    ]);
+
+    const policyResults = results[0] as ChunkSearchResult[];
+    const claimResults = results[1] as ChunkSearchResult[];
+
+    // Helper to group chunks by document ID and consolidate
+    const groupChunksByDocument = (
+      chunks: ChunkSearchResult[],
+    ): Array<{
+      _id: Id<"documents">;
+      title: string;
+      content: string;
+      _score: number;
+    }> => {
+      const groupedByDocument = new Map<Id<"documents">, ChunkSearchResult[]>();
+      for (const chunk of chunks) {
+        const docId: Id<"documents"> = chunk.documentId;
+        const list = groupedByDocument.get(docId);
+        if (list) list.push(chunk);
+        else groupedByDocument.set(docId, [chunk]);
+      }
+
+      return Array.from(groupedByDocument.entries()).map(
+        ([documentId, docChunks]) => {
+          const sortedChunks = docChunks.sort((a, b) => b._score - a._score);
+          return {
+            _id: documentId,
+            title: sortedChunks[0].documentTitle,
+            content: sortedChunks.map((c) => c.content).join("\n"),
+            _score: sortedChunks[0]._score,
+          };
+        },
+      );
+    };
+
+    const transformedPolicy = groupChunksByDocument(policyResults).map(
+      (doc) => ({
+        ...doc,
+        type: "policy" as const,
+      }),
+    );
+
+    const transformedClaim = groupChunksByDocument(claimResults).map((doc) => ({
+      ...doc,
+      type: "claim" as const,
+    }));
+
+    return {
+      policyChunks: transformedPolicy.sort((a, b) => b._score - a._score),
+      claimChunks: transformedClaim.sort((a, b) => b._score - a._score),
+    };
+  },
+});
 // Specialized chunk retrieval for different analysis types
 export const getSpecializedChunks = internalAction({
   args: {
@@ -1662,80 +1736,5 @@ export const getSpecializedChunks = internalAction({
         throw error;
       }
     });
-  },
-});
-
-// Minimal, no-tracing specialized chunk retrieval that consolidates chunks by document
-export const getSpecializedChunksRaw = action({
-  args: {
-    query: v.string(),
-    userId: v.id("users"),
-    claimId: v.id("claims"),
-  },
-  handler: async (ctx, args) => {
-    // Get both policy and claim-specific chunks
-    const results = await Promise.all([
-      ctx.runAction(api.documents.searchDocumentChunks, {
-        query: args.query,
-        userId: args.userId,
-        limit: 8,
-      }) as Promise<ChunkSearchResult[]>,
-      ctx.runAction(api.documents.searchDocumentChunks, {
-        query: args.query,
-        claimId: args.claimId,
-        userId: args.userId,
-        limit: 15,
-      }) as Promise<ChunkSearchResult[]>,
-    ]);
-
-    const policyResults = results[0] as ChunkSearchResult[];
-    const claimResults = results[1] as ChunkSearchResult[];
-
-    // Helper to group chunks by document ID and consolidate
-    const groupChunksByDocument = (
-      chunks: ChunkSearchResult[],
-    ): Array<{
-      _id: Id<"documents">;
-      title: string;
-      content: string;
-      _score: number;
-    }> => {
-      const groupedByDocument = new Map<Id<"documents">, ChunkSearchResult[]>();
-      for (const chunk of chunks) {
-        const docId: Id<"documents"> = chunk.documentId;
-        const list = groupedByDocument.get(docId);
-        if (list) list.push(chunk);
-        else groupedByDocument.set(docId, [chunk]);
-      }
-
-      return Array.from(groupedByDocument.entries()).map(
-        ([documentId, docChunks]) => {
-          const sortedChunks = docChunks.sort((a, b) => b._score - a._score);
-          return {
-            _id: documentId,
-            title: sortedChunks[0].documentTitle,
-            content: sortedChunks.map((c) => c.content).join("\n"),
-            _score: sortedChunks[0]._score,
-          };
-        },
-      );
-    };
-
-    const transformedPolicy = groupChunksByDocument(policyResults).map(
-      (doc) => ({
-        ...doc,
-        type: "policy" as const,
-      }),
-    );
-
-    const transformedClaim = groupChunksByDocument(claimResults).map((doc) => ({
-      ...doc,
-      type: "claim" as const,
-    }));
-
-    return {
-      policyChunks: transformedPolicy.sort((a, b) => b._score - a._score),
-      claimChunks: transformedClaim.sort((a, b) => b._score - a._score),
-    };
   },
 });

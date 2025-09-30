@@ -47,6 +47,86 @@ export const generatePolicyUploadUrl = mutation({
   },
 });
 
+// Public versions for API routes (authentication handled in Next.js)
+export const generateUploadUrlPublic = mutation({
+  args: {},
+  returns: v.string(),
+  handler: async (ctx) => {
+    return await ctx.storage.generateUploadUrl();
+  },
+});
+
+export const generatePolicyUploadUrlPublic = mutation({
+  args: {},
+  returns: v.string(),
+  handler: async (ctx) => {
+    return await ctx.storage.generateUploadUrl();
+  },
+});
+
+// Public function for API routes (accepts userId directly)
+export const saveDocumentsWithUserId = mutation({
+  args: {
+    documents: v.array(
+      v.object({
+        claimId: v.optional(v.id("claims")), // Optional for policy documents
+        fileName: v.string(),
+        fileType: v.union(v.literal("claim"), v.literal("policy")),
+        storageId: v.id("_storage"),
+        documentFormat: v.string(), // Only LlamaParse supported formats
+        fileSize: v.optional(v.number()),
+        contentType: v.optional(v.string()),
+      }),
+    ),
+    userId: v.id("users"),
+  },
+  returns: v.object({
+    documentIds: v.array(v.id("documents")),
+  }),
+  handler: async (ctx, args) => {
+    // Verify claim ownership if claimId is provided
+    if (args.documents.some((doc) => doc.claimId)) {
+      const claimIds = Array.from(
+        new Set(args.documents.map((doc) => doc.claimId)),
+      ).filter((id) => id !== null && id !== undefined);
+
+      const claims = (
+        await Promise.all(claimIds.map((claimId) => ctx.db.get(claimId)))
+      ).filter((c) => c !== null);
+
+      if (claims.some((claim) => claim.userId !== args.userId)) {
+        throw new Error("Claim not found or access denied");
+      }
+    }
+
+    const documentIds = await Promise.all(
+      args.documents.map(
+        async (doc) =>
+          await ctx.db.insert("documents", {
+            claimId: doc.claimId,
+            userId: args.userId,
+            fileName: doc.fileName,
+            fileType: doc.fileType,
+            storageId: doc.storageId,
+            documentFormat: doc.documentFormat,
+            uploadedAt: Date.now(),
+            fileSize: doc.fileSize,
+            contentType: doc.contentType,
+          }),
+      ),
+    );
+
+    // Schedule document processing (with Maxim tracing)
+    await ctx.scheduler.runAfter(0, internal.documents.processDocuments, {
+      documentIds,
+    });
+
+    return {
+      documentIds,
+    };
+  },
+});
+
 export const saveDocuments = mutation({
   args: {
     documents: v.array(
@@ -321,6 +401,69 @@ export const cleanupFailedUpload = internalMutation({
       throw error;
     }
     return null;
+  },
+});
+
+// Public function for API routes (accepts userId directly)
+export const savePolicyDocumentsWithUserId = mutation({
+  args: {
+    targetUserId: v.id("users"),
+    documents: v.array(
+      v.object({
+        fileName: v.string(),
+        storageId: v.id("_storage"),
+        documentFormat: v.string(),
+        fileSize: v.optional(v.number()),
+        contentType: v.optional(v.string()),
+      }),
+    ),
+  },
+  returns: v.object({
+    documentIds: v.array(v.id("documents")),
+  }),
+  handler: async (ctx, args) => {
+    try {
+      const documentIds = await Promise.all(
+        args.documents.map(
+          async (doc): Promise<Id<"documents">> =>
+            await ctx.db.insert("documents", {
+              claimId: undefined, // Policy documents don't belong to claims
+              userId: args.targetUserId,
+              fileName: doc.fileName,
+              fileType: "policy",
+              storageId: doc.storageId,
+              documentFormat: doc.documentFormat,
+              uploadedAt: Date.now(),
+              fileSize: doc.fileSize,
+              contentType: doc.contentType,
+            }),
+        ),
+      );
+
+      // Schedule document processing for policy documents (with Maxim tracing)
+      await ctx.scheduler.runAfter(0, internal.documents.processDocuments, {
+        documentIds,
+      });
+
+      return {
+        documentIds,
+      };
+    } catch (error) {
+      // Clean up the uploaded file on any error
+      await Promise.all(
+        args.documents.map(
+          async (doc) =>
+            await ctx.runMutation(internal.documents.cleanupFailedUpload, {
+              storageId: doc.storageId,
+            }),
+        ),
+      );
+      const errorMessage =
+        error instanceof Error
+          ? error.message
+          : "Failed to save policy document";
+      throw new Error(errorMessage);
+    }
   },
 });
 
@@ -637,6 +780,32 @@ export const updateEmbeddingProgress = internalMutation({
         lastProcessedAt: Date.now(),
       },
       embeddingError: args.error,
+    });
+  },
+});
+
+export const insertChunk = internalMutation({
+  args: {
+    documentId: v.id("documents"),
+    userId: v.id("users"),
+    claimId: v.optional(v.id("claims")),
+    content: v.string(),
+    embedding: v.array(v.float64()),
+    chunkIndex: v.number(),
+    startIndex: v.optional(v.number()),
+    endIndex: v.optional(v.number()),
+  },
+  returns: v.id("chunks"),
+  handler: async (ctx, args) => {
+    return await ctx.db.insert("chunks", {
+      documentId: args.documentId,
+      userId: args.userId,
+      claimId: args.claimId,
+      content: args.content,
+      embedding: args.embedding,
+      chunkIndex: args.chunkIndex,
+      startIndex: args.startIndex,
+      endIndex: args.endIndex,
     });
   },
 });
@@ -976,5 +1145,250 @@ export const chunkTextAction = internalAction({
     }
 
     return chunks;
+  },
+});
+
+// HTTP wrapper functions that exclude Maxim observability
+export const savePolicyDocumentsHttp = internalMutation({
+  args: {
+    documents: v.array(
+      v.object({
+        fileName: v.string(),
+        storageId: v.id("_storage"),
+        documentFormat: v.string(),
+        fileSize: v.optional(v.number()),
+        contentType: v.optional(v.string()),
+      }),
+    ),
+    targetUserId: v.id("users"),
+  },
+  returns: v.object({
+    documentIds: v.array(v.id("documents")),
+  }),
+  handler: async (ctx, args) => {
+    try {
+      const documentIds = await Promise.all(
+        args.documents.map(
+          async (doc): Promise<Id<"documents">> =>
+            await ctx.db.insert("documents", {
+              claimId: undefined, // Policy documents don't belong to claims
+              userId: args.targetUserId,
+              fileName: doc.fileName,
+              fileType: "policy",
+              storageId: doc.storageId,
+              documentFormat: doc.documentFormat,
+              uploadedAt: Date.now(),
+              fileSize: doc.fileSize,
+              contentType: doc.contentType,
+            }),
+        ),
+      );
+
+      // Schedule document processing for policy documents (with Maxim tracing)
+      await ctx.scheduler.runAfter(0, internal.documents.processDocuments, {
+        documentIds,
+      });
+
+      return {
+        documentIds,
+      };
+    } catch (error) {
+      // Clean up the uploaded file on any error
+      await Promise.all(
+        args.documents.map(
+          async (doc) =>
+            await ctx.runMutation(internal.documents.cleanupFailedUpload, {
+              storageId: doc.storageId,
+            }),
+        ),
+      );
+      const errorMessage =
+        error instanceof Error
+          ? error.message
+          : "Failed to save policy document";
+      throw new Error(errorMessage);
+    }
+  },
+});
+
+export const saveDocumentsHttp = internalMutation({
+  args: {
+    documents: v.array(
+      v.object({
+        claimId: v.optional(v.id("claims")),
+        fileName: v.string(),
+        fileType: v.union(v.literal("claim"), v.literal("policy")),
+        storageId: v.id("_storage"),
+        documentFormat: v.string(),
+        fileSize: v.optional(v.number()),
+        contentType: v.optional(v.string()),
+      }),
+    ),
+    userId: v.id("users"),
+  },
+  returns: v.object({
+    documentIds: v.array(v.id("documents")),
+  }),
+  handler: async (ctx, args) => {
+    const documentIds = await Promise.all(
+      args.documents.map(
+        async (doc) =>
+          await ctx.db.insert("documents", {
+            claimId: doc.claimId,
+            userId: args.userId,
+            fileName: doc.fileName,
+            fileType: doc.fileType,
+            storageId: doc.storageId,
+            documentFormat: doc.documentFormat,
+            uploadedAt: Date.now(),
+            fileSize: doc.fileSize,
+            contentType: doc.contentType,
+          }),
+      ),
+    );
+
+    // Schedule document processing (with Maxim tracing)
+    await ctx.scheduler.runAfter(0, internal.documents.processDocuments, {
+      documentIds,
+    });
+
+    return {
+      documentIds,
+    };
+  },
+});
+
+// HTTP version of processDocuments without Maxim tracing
+export const processDocumentsHttp = internalAction({
+  args: {
+    documentIds: v.array(v.id("documents")),
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const documents = await ctx.runQuery(internal.documents.getDocumentsById, {
+      documentIds: args.documentIds,
+    });
+
+    await Promise.all(
+      documents.map(async (document) => {
+        if (!document) return;
+
+        try {
+          // Process document using the existing processor (with Maxim tracing)
+          const processedDoc = await ctx.runAction(
+            internal.documentProcessor.processDocumentContent,
+            {
+              documentId: document._id,
+              storageId: document.storageId,
+              documentFormat: document.documentFormat,
+              fileName: document.fileName,
+            },
+          );
+
+          // Update document with extracted text
+          await ctx.runMutation(internal.documents.updateDocumentText, {
+            documentId: document._id,
+            extractedText: processedDoc.extractedText,
+          });
+
+          // Generate embeddings using the original flow
+          await ctx.runAction(internal.documentsNode.createEmbeddings, {
+            documentId: document._id,
+          });
+        } catch (error) {
+          console.error("Document processing failed:", error);
+          // Update claim status to flagged if processing fails
+          if (document.claimId) {
+            await ctx.runMutation(internal.documents.updateClaimStatus, {
+              claimId: document.claimId,
+              status: "requires_review",
+            });
+          }
+        }
+      }),
+    );
+
+    // For claim documents, schedule claim processing check
+    const claimDoc = documents.find(
+      (doc) => doc && doc.claimId !== null && doc.claimId !== undefined,
+    );
+    if (claimDoc) {
+      await ctx.scheduler.runAfter(
+        5000,
+        internal.documents.checkAndProcessClaim,
+        {
+          claimId: claimDoc.claimId!,
+        },
+      );
+    }
+  },
+});
+
+export const checkAndProcessClaimHttp = internalAction({
+  args: {
+    claimId: v.id("claims"),
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const documents = await ctx.runQuery(
+      internal.documents.getClaimDocumentsForProcessing,
+      { claimId: args.claimId },
+    );
+
+    if (documents.length === 0) {
+      console.log(`No documents found for claim ${args.claimId}`);
+      return;
+    }
+
+    const allCompleted = documents.every(
+      (doc) => doc.embeddingStatus === "completed",
+    );
+    const anyFailed = documents.some((doc) => doc.embeddingStatus === "failed");
+
+    if (anyFailed) {
+      await ctx.runMutation(internal.documents.updateClaimStatus, {
+        claimId: args.claimId,
+        status: "requires_review",
+      });
+      console.log(
+        `Claim ${args.claimId} requires review due to failed document embeddings`,
+      );
+    } else if (allCompleted) {
+      // All embeddings are complete, proceed with claim processing (with Maxim tracing)
+      await ctx.runAction(internal.documents.processClaim, {
+        claimId: args.claimId,
+      });
+    } else {
+      // Some documents are still processing, check again later
+      console.log(
+        `Claim ${args.claimId} still has documents processing, checking again in 5 seconds`,
+      );
+      await ctx.scheduler.runAfter(
+        5000,
+        internal.documents.checkAndProcessClaim,
+        {
+          claimId: args.claimId,
+        },
+      );
+    }
+  },
+});
+
+export const processClaimHttp = internalAction({
+  args: {
+    claimId: v.id("claims"),
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    // Update claim status
+    await ctx.runMutation(internal.documents.updateClaimStatus, {
+      claimId: args.claimId,
+      status: "processing_claim",
+    });
+
+    // Fire-and-forget analysis orchestration (with Maxim tracing)
+    await ctx.scheduler.runAfter(0, internal.claimAINode.analyzeClaimAction, {
+      claimId: args.claimId,
+    });
   },
 });
